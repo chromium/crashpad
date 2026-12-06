@@ -175,6 +175,8 @@ class IOSIntermediateDumpWriter final {
   //! \note This method automatically chooses between `vm_read_overwrite` with
   //!     a local stack buffer for small reads (<= 512 bytes) and `vm_read`
   //!     for larger reads to avoid unnecessary virtual memory allocations.
+  //!     When `value_length` is 0, an empty property is written directly
+  //!     without reading `value`.
   bool AddPropertyBytes(IntermediateDumpKey key,
                         const void* value,
                         size_t value_length);

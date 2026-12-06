@@ -189,6 +189,24 @@ TEST_F(IOSIntermediateDumpWriterTest, BadProperty) {
   EXPECT_TRUE(writer_->Close());
 }
 
+TEST_F(IOSIntermediateDumpWriterTest, ZeroLengthProperty) {
+  ASSERT_TRUE(writer_->Open(path()));
+
+  // Zero-length properties (including `nullptr`) must succeed without invoking
+  // VM reads or passing `nullptr` to `memcpy()` in `BufferedWrite()`.
+  const char stack_data[4] = {'a', 'b', 'c', 'd'};
+  EXPECT_TRUE(writer_->AddPropertyBytes(Key::kVersion, nullptr, 0));
+  EXPECT_TRUE(writer_->AddPropertyBytes(Key::kVersion, stack_data, 0));
+  EXPECT_TRUE(writer_->Close());
+
+  std::string contents;
+  ASSERT_TRUE(LoggingReadEntireFile(path(), &contents));
+  std::string expected;
+  expected.append("\x5\x1\0\0\0\0\0\0\0\0\0", 11);
+  expected.append("\x5\x1\0\0\0\0\0\0\0\0\0", 11);
+  EXPECT_EQ(contents, expected);
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace crashpad

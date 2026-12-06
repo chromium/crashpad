@@ -151,6 +151,10 @@ bool IOSIntermediateDumpWriter::ReadCStringInternal(const char* value,
 bool IOSIntermediateDumpWriter::AddPropertyBytes(IntermediateDumpKey key,
                                                  const void* value,
                                                  size_t value_length) {
+  if (value_length == 0) {
+    return Property(key, nullptr, 0);
+  }
+
   constexpr size_t kMaxPropertyBytesSmallSize = 512;
   if (value_length <= kMaxPropertyBytesSmallSize) {
     char buffer[kMaxPropertyBytesSmallSize];
@@ -229,6 +233,10 @@ bool IOSIntermediateDumpWriter::FlushWriteBuffer() {
 
 bool IOSIntermediateDumpWriter::BufferedWrite(const void* data,
                                               size_t data_size) {
+  if (data_size == 0) {
+    return true;
+  }
+
   const char* data_char = static_cast<const char*>(data);
   // If `buffer_` is occupied, fill it up first, and flush if full.
   if (buffer_occupied_ > 0) {
