@@ -152,8 +152,10 @@ TEST_F(IOSIntermediateDumpWriterTest, MissingPropertyString) {
                         region_size,
                         VM_FLAGS_ANYWHERE),
             0);
-  base::apple::ScopedMachVM vm_owner(reinterpret_cast<vm_address_t>(region),
-                                     region_size);
+  base::apple::ScopedMachVM vm_page0(reinterpret_cast<vm_address_t>(region),
+                                     page_size);
+  base::apple::ScopedMachVM vm_page1(
+      reinterpret_cast<vm_address_t>(region + page_size), page_size);
 
   // Fill first page with 'A' and second with 'B'.
   memset(region, 'A', page_size);
@@ -175,6 +177,7 @@ TEST_F(IOSIntermediateDumpWriterTest, MissingPropertyString) {
   ASSERT_EQ(contents, result);
 
   // Dealloc second page.
+  vm_page1.release();
   ASSERT_EQ(vm_deallocate(mach_task_self(),
                           reinterpret_cast<vm_address_t>(region + page_size),
                           page_size),
