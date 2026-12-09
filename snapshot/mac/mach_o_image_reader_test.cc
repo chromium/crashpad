@@ -788,6 +788,67 @@ TEST(MachOImageReader, DysymtabExtDefSymOutOfRange) {
   }
 }
 
+// Tests that `MachOImageReader::Initialize()` rejects an `LC_DYSYMTAB` load
+// command whose `cmdsize` is smaller than `dysymtab_command`.
+TEST(MachOImageReader, TruncatedDysymtabCommand) {
+  struct SyntheticImage {
+    MachHeader header;
+    SegmentCommand text;
+    dysymtab_command dysymtab;
+  };
+  static_assert(sizeof(SyntheticImage) == sizeof(MachHeader) +
+                                              sizeof(SegmentCommand) +
+                                              sizeof(dysymtab_command),
+                "unexpected padding in SyntheticImage");
+
+  SyntheticImage image = {};
+  image.header.magic = kMachMagic;
+  image.header.cputype = kCPUType;
+  image.header.filetype = MH_BUNDLE;
+  image.header.ncmds = 2;
+
+  image.text.cmd = kSegmentCommand;
+  image.text.cmdsize = sizeof(image.text);
+  strlcpy(image.text.segname, SEG_TEXT, sizeof(image.text.segname));
+  image.text.vmsize = sizeof(SyntheticImage);
+  image.text.filesize = sizeof(SyntheticImage);
+
+  image.dysymtab.cmd = LC_DYSYMTAB;
+
+  ProcessReaderMac process_reader;
+  ASSERT_TRUE(process_reader.Initialize(mach_task_self()));
+
+  const mach_vm_address_t image_address =
+      FromPointerCast<mach_vm_address_t>(&image);
+
+  static constexpr struct {
+    uint32_t cmdsize;
+    bool valid;
+  } kTestCases[] = {
+      // Exact size of `dysymtab_command`.
+      {sizeof(dysymtab_command), true},
+
+      // `symtab_command` size (previously accepted by mistake).
+      {sizeof(symtab_command), false},
+
+      // Just smaller than `dysymtab_command`.
+      {sizeof(dysymtab_command) - sizeof(uint32_t), false},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(base::StringPrintf("cmdsize %u", test_case.cmdsize));
+
+    image.dysymtab.cmdsize = test_case.cmdsize;
+    image.header.sizeofcmds =
+        static_cast<uint32_t>(sizeof(image.text) + test_case.cmdsize);
+
+    MachOImageReader image_reader;
+    EXPECT_EQ(
+        image_reader.Initialize(&process_reader, image_address, "synthetic"),
+        test_case.valid);
+  }
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace crashpad
