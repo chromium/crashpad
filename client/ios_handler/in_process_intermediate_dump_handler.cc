@@ -1345,8 +1345,19 @@ void InProcessIntermediateDumpHandler::WriteCrashpadExtraMemoryRanges(
 
   SimpleAddressRangeBag::Iterator iterator(*(extra_memory_ranges.get()));
   while (const SimpleAddressRangeBag::Entry* entry = iterator.Next()) {
-    const uint64_t& address = entry->base;
-    const uint64_t& size = entry->size;
+    uint64_t address = entry->base;
+    if (IsMemoryTaggingEnabled()) {
+      if ((address & kNonMTETopByteMask) != 0) {
+        continue;
+      }
+      // Strip the 4-bit MTE tag so minidump extra memory ranges record
+      // canonical untagged addresses matching `MaybeCaptureMemoryAround()`.
+      address &= ~kMTETagMask;
+      if (address == 0) {
+        continue;
+      }
+    }
+    const uint64_t size = entry->size;
     IOSIntermediateDumpWriter::ScopedArrayMap memory_region_map(writer);
     WriteProperty(
         writer, IntermediateDumpKey::kModuleExtraMemoryRegionAddress, &address);
@@ -1379,6 +1390,11 @@ void InProcessIntermediateDumpHandler::
   SimpleAddressRangeBag::Iterator iterator(
       *(intermediate_dump_extra_memory.get()));
   while (const SimpleAddressRangeBag::Entry* entry = iterator.Next()) {
+    // Preserve raw `entry->base` here: consumers such as
+    // `gwp_asan::CrashAnalyzer` match `IntermediateDumpExtraMemory()` entries
+    // by exact address equality against raw pointers in allocator state.
+    // `WritePropertyBytes()` safely reads MTE-tagged addresses via
+    // `ScopedUntaggedVMRemap`.
     const uint64_t& address = entry->base;
     const uint64_t& size = entry->size;
     IOSIntermediateDumpWriter::ScopedArrayMap memory_region_map(writer);

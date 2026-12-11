@@ -65,6 +65,20 @@ class ReadToString : public crashpad::MemorySnapshot::Delegate {
   }
 };
 
+class ScopedExtraRanges {
+ public:
+  explicit ScopedExtraRanges(SimpleAddressRangeBag* bag) {
+    CrashpadInfo::GetCrashpadInfo()->set_extra_memory_ranges(bag);
+  }
+
+  ScopedExtraRanges(const ScopedExtraRanges&) = delete;
+  ScopedExtraRanges& operator=(const ScopedExtraRanges&) = delete;
+
+  ~ScopedExtraRanges() {
+    CrashpadInfo::GetCrashpadInfo()->set_extra_memory_ranges(nullptr);
+  }
+};
+
 class InProcessIntermediateDumpHandlerTest : public testing::Test {
  protected:
   // testing::Test:
@@ -284,19 +298,23 @@ TEST_F(InProcessIntermediateDumpHandlerTest, TestExtraMemoryRanges) {
   // Put the string on the heap so the memory doesn't coalesce with the stack.
   std::unique_ptr<std::string> someExtraMemoryString(
       new std::string("extra memory range"));
-  crashpad::SimpleAddressRangeBag* ios_extra_ranges =
-      new crashpad::SimpleAddressRangeBag();
-  crashpad::CrashpadInfo::GetCrashpadInfo()->set_extra_memory_ranges(
-      ios_extra_ranges);
-  ios_extra_ranges->Insert((void*)someExtraMemoryString->c_str(), 18);
-  WriteReportAndCloseWriter();
-  crashpad::CrashpadInfo::GetCrashpadInfo()->set_extra_memory_ranges(nullptr);
+  uint64_t expected_address =
+      reinterpret_cast<uint64_t>(someExtraMemoryString->c_str());
+  if (internal::IsMemoryTaggingEnabled()) {
+    expected_address &= ~internal::kMTETagMask;
+  }
+  crashpad::SimpleAddressRangeBag ios_extra_ranges;
+  ios_extra_ranges.Insert(const_cast<char*>(someExtraMemoryString->c_str()),
+                          18);
+  {
+    ScopedExtraRanges scoped_ranges(&ios_extra_ranges);
+    WriteReportAndCloseWriter();
+  }
   internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
   ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
   ASSERT_EQ(process_snapshot.ExtraMemory().size(), 1LU);
   auto memory = process_snapshot.ExtraMemory()[0];
-  EXPECT_EQ(memory->Address(),
-            reinterpret_cast<uint64_t>(someExtraMemoryString->c_str()));
+  EXPECT_EQ(memory->Address(), expected_address);
   EXPECT_EQ(memory->Size(), 18LU);
   ReadToString delegate;
   ASSERT_TRUE(memory->Read(&delegate));
@@ -309,10 +327,9 @@ TEST_F(InProcessIntermediateDumpHandlerTest, TestExtraMemoryRanges) {
 
   ProcessSnapshotMinidump process_snapshot_minidump;
   EXPECT_TRUE(process_snapshot_minidump.Initialize(&string_file));
-  bool found;
+  bool found = false;
   for (auto minidump_memory : process_snapshot_minidump.ExtraMemory()) {
-    if (minidump_memory->Address() ==
-            reinterpret_cast<uint64_t>(someExtraMemoryString->c_str()) &&
+    if (minidump_memory->Address() == expected_address &&
         minidump_memory->Size() == 18LU) {
       found = true;
       break;
@@ -1274,6 +1291,97 @@ TEST_F(InProcessIntermediateDumpHandlerTest,
     }
   }
   EXPECT_TRUE(saw_mte_msg);
+#endif
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestExtraMemoryRangesStripsMTETag) {
+#if TARGET_OS_SIMULATOR
+  if (HasMacOSBrokeDYLDTaskInfo()) {
+    ASSERT_TRUE(LoggingRemoveFile(path()));
+    return;
+  }
+#endif
+
+  // Isolate the test buffer in its own page so it cannot coalesce with stack.
+  vm_address_t region = 0;
+  const vm_size_t page_size = vm_page_size;
+  ASSERT_EQ(
+      vm_allocate(mach_task_self(), &region, page_size, VM_FLAGS_ANYWHERE),
+      KERN_SUCCESS);
+  base::apple::ScopedMachVM vm_owner(region, page_size);
+  static constexpr char kPayload[] = "extra_mem_mte_strip";
+  memcpy(reinterpret_cast<void*>(region), kPayload, sizeof(kPayload) - 1);
+
+  SimpleAddressRangeBag extra_ranges;
+  const uint64_t untagged_addr = static_cast<uint64_t>(region);
+  const uint64_t tagged_addr = untagged_addr | (0x5ULL << 56);
+  const uint64_t non_mte_top_byte_addr = untagged_addr | (0x10ULL << 56);
+  const uint64_t tagged_null_addr = 0x05ULL << 56;
+  extra_ranges.Insert(reinterpret_cast<void*>(tagged_addr),
+                      sizeof(kPayload) - 1);
+  extra_ranges.Insert(reinterpret_cast<void*>(non_mte_top_byte_addr),
+                      sizeof(kPayload) - 1);
+  extra_ranges.Insert(reinterpret_cast<void*>(tagged_null_addr), 16);
+
+  {
+    internal::ScopedForceMemoryTaggingForTesting force_mte;
+    ScopedExtraRanges scoped_ranges(&extra_ranges);
+    WriteReportAndCloseWriter();
+  }
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+  ASSERT_EQ(process_snapshot.ExtraMemory().size(), 1u);
+  const MemorySnapshot* memory = process_snapshot.ExtraMemory()[0];
+  EXPECT_EQ(memory->Address(), untagged_addr);
+  EXPECT_EQ(memory->Size(), sizeof(kPayload) - 1);
+  ReadToString delegate;
+  ASSERT_TRUE(memory->Read(&delegate));
+  EXPECT_EQ(delegate.result, kPayload);
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest, TestExtraMemoryRangesWithMTE) {
+#if !defined(ARCH_CPU_ARM64) || !defined(VM_FLAGS_MTE)
+  GTEST_SKIP() << "Hardware MTE requires ARM64 and VM_FLAGS_MTE";
+#else
+  if (!internal::IsHardwareMemoryTaggingEnabled()) {
+    GTEST_SKIP() << "Hardware MTE is not enabled in this process";
+  }
+
+  vm_address_t mte_region = 0;
+  const vm_size_t page_size = vm_page_size;
+  kern_return_t kr = vm_allocate(mach_task_self(),
+                                 &mte_region,
+                                 page_size,
+                                 VM_FLAGS_ANYWHERE | VM_FLAGS_MTE);
+  ASSERT_EQ(kr, KERN_SUCCESS) << MachErrorMessage(kr, "vm_allocate");
+  base::apple::ScopedMachVM vm_owner(mte_region, page_size);
+
+  vm_address_t g0 = mte_region | (0x3ULL << 56);
+  vm_address_t g1 = (mte_region + 16) | (0x7ULL << 56);
+  SetMemoryTagForTesting(g0);
+  SetMemoryTagForTesting(g1);
+  memcpy(reinterpret_cast<void*>(g0), "0123456789abcdef", 16);
+  memcpy(reinterpret_cast<void*>(g1), "EXTRA_MEM_MTE_OK", 16);
+
+  SimpleAddressRangeBag extra_ranges;
+  extra_ranges.Insert(reinterpret_cast<void*>(g0), 32);
+
+  {
+    ScopedExtraRanges scoped_ranges(&extra_ranges);
+    WriteReportAndCloseWriter();
+  }
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+  ASSERT_EQ(process_snapshot.ExtraMemory().size(), 1u);
+  const MemorySnapshot* memory = process_snapshot.ExtraMemory()[0];
+  EXPECT_EQ(memory->Address(), static_cast<uint64_t>(mte_region));
+  EXPECT_EQ(memory->Size(), 32u);
+  ReadToString delegate;
+  ASSERT_TRUE(memory->Read(&delegate));
+  EXPECT_EQ(delegate.result, "0123456789abcdefEXTRA_MEM_MTE_OK");
 #endif
 }
 
