@@ -164,6 +164,21 @@ void WritePropertyCString(IOSIntermediateDumpWriter* writer,
     WriteError(key);
 }
 
+//! \brief Call AddPropertyCStringTruncated with raw error log.
+//!
+//! \param[in] writer The dump writer.
+//! \param[in] key The key to write.
+//! \param[in] max_length The maximum string length.
+//! \param[in] value Memory to be written.
+void WritePropertyCStringTruncated(IOSIntermediateDumpWriter* writer,
+                                   IntermediateDumpKey key,
+                                   size_t max_length,
+                                   const char* value) {
+  if (!writer->AddPropertyCStringTruncated(key, max_length, value)) {
+    WriteError(key);
+  }
+}
+
 kern_return_t MachVMRegionRecurseDeepest(task_t task,
                                          vm_address_t* address,
                                          vm_size_t* size,
@@ -533,20 +548,18 @@ void WriteAppleCrashReporterAnnotations(
   IOSIntermediateDumpWriter::ScopedMap annotation_map(
       writer, IntermediateDumpKey::kAnnotationsCrashInfo);
   if (crash_info->message) {
-    const size_t message_len = strnlen(
-        reinterpret_cast<const char*>(crash_info->message), kMaxMessageSize);
-    WritePropertyBytes(writer,
-                       IntermediateDumpKey::kAnnotationsCrashInfoMessage1,
-                       reinterpret_cast<const void*>(crash_info->message),
-                       message_len);
+    WritePropertyCStringTruncated(
+        writer,
+        IntermediateDumpKey::kAnnotationsCrashInfoMessage1,
+        kMaxMessageSize,
+        reinterpret_cast<const char*>(crash_info->message));
   }
   if (crash_info->message2) {
-    const size_t message_len = strnlen(
-        reinterpret_cast<const char*>(crash_info->message2), kMaxMessageSize);
-    WritePropertyBytes(writer,
-                       IntermediateDumpKey::kAnnotationsCrashInfoMessage2,
-                       reinterpret_cast<const void*>(crash_info->message2),
-                       message_len);
+    WritePropertyCStringTruncated(
+        writer,
+        IntermediateDumpKey::kAnnotationsCrashInfoMessage2,
+        kMaxMessageSize,
+        reinterpret_cast<const char*>(crash_info->message2));
   }
 }
 

@@ -14,6 +14,7 @@
 
 #include "client/ios_handler/in_process_intermediate_dump_handler.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/utsname.h>
@@ -1106,6 +1107,173 @@ TEST_F(InProcessIntermediateDumpHandlerTest,
   EXPECT_EQ(mte_valid_val, "mte_ok");
   EXPECT_EQ(mte_unaligned_val, "unalign_ok");
   EXPECT_FALSE(saw_stale);
+#endif
+}
+
+namespace {
+
+struct TestCrashReporterAnnotations {
+  uint64_t version;
+  uint64_t message;
+  uint64_t signature_string;
+  uint64_t backtrace;
+  uint64_t message2;
+  uint64_t thread;
+  uint64_t dialog_mode;
+  uint64_t abort_cause;
+};
+
+// `crashpad_tests` does not otherwise emit `__DATA,__crash_info`, so placing a
+// single test record in this section puts it at offset 0 where
+// `WriteDataSegmentAnnotations()` reads `sizeof(crashreporter_annotations_t)`.
+__attribute__((used, section("__DATA,__crash_info")))
+TestCrashReporterAnnotations g_test_crash_info = {
+    5,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+};
+
+class ScopedTestCrashInfo {
+ public:
+  ScopedTestCrashInfo(uint64_t msg1, uint64_t msg2) {
+    g_test_crash_info.message = msg1;
+    g_test_crash_info.message2 = msg2;
+  }
+
+  ScopedTestCrashInfo(const ScopedTestCrashInfo&) = delete;
+  ScopedTestCrashInfo& operator=(const ScopedTestCrashInfo&) = delete;
+
+  ~ScopedTestCrashInfo() {
+    g_test_crash_info.message = 0;
+    g_test_crash_info.message2 = 0;
+  }
+};
+
+}  // namespace
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestAppleCrashReporterAnnotations) {
+#if TARGET_OS_SIMULATOR
+  if (HasMacOSBrokeDYLDTaskInfo()) {
+    ASSERT_TRUE(LoggingRemoveFile(path()));
+    return;
+  }
+#endif
+
+  static constexpr char kMsg1[] = "#TEST# crash_info_message_1";
+  const std::string long_msg2 = "#TEST# " + std::string(4200, 'Y');
+
+  {
+    ScopedTestCrashInfo crash_info(
+        reinterpret_cast<uint64_t>(kMsg1),
+        reinterpret_cast<uint64_t>(long_msg2.c_str()));
+    WriteReportAndCloseWriter();
+  }
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+
+  bool saw_msg1 = false;
+  bool saw_msg2 = false;
+  for (const auto* module : process_snapshot.Modules()) {
+    for (const auto& annotation : module->AnnotationsVector()) {
+      if (annotation == kMsg1) {
+        saw_msg1 = true;
+      } else if (annotation == long_msg2.substr(0, 4096)) {
+        saw_msg2 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_msg1);
+  EXPECT_TRUE(saw_msg2);
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestAppleCrashReporterAnnotationsInvalidPointer) {
+#if TARGET_OS_SIMULATOR
+  if (HasMacOSBrokeDYLDTaskInfo()) {
+    ASSERT_TRUE(LoggingRemoveFile(path()));
+    return;
+  }
+#endif
+
+  static constexpr char kValidMsg2[] = "#TEST# valid_crash_info_msg2";
+  // Non-canonical pointer with bits [63:60] set must not fault in the crash
+  // handler and must not prevent `message2` from being captured.
+  const uint64_t invalid_msg1 =
+      reinterpret_cast<uint64_t>(kValidMsg2) | (0x10ULL << 56);
+
+  {
+    internal::ScopedForceMemoryTaggingForTesting force_mte;
+    ScopedTestCrashInfo crash_info(invalid_msg1,
+                                   reinterpret_cast<uint64_t>(kValidMsg2));
+    WriteReportAndCloseWriter();
+  }
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+
+  int msg2_count = 0;
+  for (const auto* module : process_snapshot.Modules()) {
+    for (const auto& annotation : module->AnnotationsVector()) {
+      if (annotation == kValidMsg2) {
+        ++msg2_count;
+      }
+    }
+  }
+  EXPECT_EQ(msg2_count, 1);
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestAppleCrashReporterAnnotationsWithMTE) {
+#if !defined(ARCH_CPU_ARM64) || !defined(VM_FLAGS_MTE)
+  GTEST_SKIP() << "Hardware MTE requires ARM64 and VM_FLAGS_MTE";
+#else
+  if (!internal::IsHardwareMemoryTaggingEnabled()) {
+    GTEST_SKIP() << "Hardware MTE is not enabled in this process";
+  }
+
+  vm_address_t mte_region = 0;
+  const vm_size_t page_size = vm_page_size;
+  kern_return_t kr = vm_allocate(mach_task_self(),
+                                 &mte_region,
+                                 page_size,
+                                 VM_FLAGS_ANYWHERE | VM_FLAGS_MTE);
+  ASSERT_EQ(kr, KERN_SUCCESS) << MachErrorMessage(kr, "vm_allocate");
+  base::apple::ScopedMachVM vm_owner(mte_region, page_size);
+
+  // Place a crash-info string spanning two differently-tagged granules and
+  // point `message` at it with a third mismatched tag. Raw `strnlen()` would
+  // raise `EXC_ARM_MTE_TAGCHECK_FAIL` here.
+  vm_address_t g0 = mte_region | (0x3ULL << 56);
+  vm_address_t g1 = (mte_region + 16) | (0x7ULL << 56);
+  SetMemoryTagForTesting(g0);
+  SetMemoryTagForTesting(g1);
+  memcpy(reinterpret_cast<void*>(g0), "#TEST# mte_info_", 16);
+  memcpy(reinterpret_cast<void*>(g1), "granule2\0", 9);
+
+  {
+    ScopedTestCrashInfo crash_info(mte_region | (0x9ULL << 56), 0);
+    WriteReportAndCloseWriter();
+  }
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+
+  bool saw_mte_msg = false;
+  for (const auto* module : process_snapshot.Modules()) {
+    for (const auto& annotation : module->AnnotationsVector()) {
+      if (annotation == "#TEST# mte_info_granule2") {
+        saw_mte_msg = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_mte_msg);
 #endif
 }
 
