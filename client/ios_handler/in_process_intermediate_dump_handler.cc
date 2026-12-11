@@ -1229,46 +1229,45 @@ void InProcessIntermediateDumpHandler::WriteCrashpadAnnotationsList(
     return;
   }
 
-  for (size_t index = 0;
-       current->link_node() != annotation_list.get()->tail_pointer() &&
-       index < kMaxNumberOfAnnotations;
-       ++index) {
-    ScopedVMRead<Annotation> node;
+  for (size_t index = 0; index < kMaxNumberOfAnnotations; ++index) {
+    Annotation* const live_node = current->GetLinkNode();
+    if (live_node == annotation_list.get()->tail_pointer()) {
+      break;
+    }
 
     // Like above, use vm_read() to ensure that the node in the linked list is
     // valid and copy its memory into a newly-allocated buffer.
     //
     // In the case where the pointer has been clobbered or the memory range is
     // not readable, skip reading this and all further Annotations.
-    if (!node.Read(current->link_node())) {
+    if (!current.Read(live_node)) {
       CRASHPAD_RAW_LOG("Unable to read annotation");
       return;
     }
-    current.Read(current->link_node());
-
-    if (node->size() == 0)
-      continue;
-
-    if (node->size() > Annotation::kValueMaxSize) {
-      CRASHPAD_RAW_LOG("Incorrect annotation length");
-      continue;
-    }
 
     // For Annotations which support guarding reads from concurrent writes, map
-    // their memory read-write using vm_remap(), then declare a ScopedSpinGuard
-    // which lives for the duration of the read.
+    // the live Annotation read-write using vm_remap(), then declare a
+    // ScopedSpinGuard which lives for the duration of the read.
+    // `mapped_node` must be declared before `annotation_guard` so the guard
+    // releases its lock before the mapping is deallocated.
     ScopedVMMap<Annotation> mapped_node;
     std::optional<ScopedSpinGuard> annotation_guard;
-    if (node->concurrent_access_guard_mode() ==
+    const Annotation* annotation = current.get();
+    if (current->concurrent_access_guard_mode() ==
         Annotation::ConcurrentAccessGuardMode::kScopedSpinGuard) {
       constexpr vm_prot_t kDesiredProtection = VM_PROT_WRITE | VM_PROT_READ;
-      if (!mapped_node.Map(node.get()) ||
+      if (!mapped_node.Map(live_node) ||
           (mapped_node.CurrentProtection() & kDesiredProtection) !=
               kDesiredProtection) {
         CRASHPAD_RAW_LOG("Unable to map annotation");
 
         // Skip this annotation rather than giving up entirely, since the linked
         // node should still be valid.
+        continue;
+      }
+
+      if (mapped_node->concurrent_access_guard_mode() !=
+          Annotation::ConcurrentAccessGuardMode::kScopedSpinGuard) {
         continue;
       }
 
@@ -1282,18 +1281,32 @@ void InProcessIntermediateDumpHandler::WriteCrashpadAnnotationsList(
         // don't log here and skip the annotation.
         continue;
       }
+
+      // Read metadata from the locked live annotation so `size()` matches the
+      // buffer contents guarded by `annotation_guard`.
+      annotation = mapped_node.get();
+    }
+
+    const Annotation::ValueSizeType size = annotation->size();
+    if (size == 0) {
+      continue;
+    }
+
+    if (size > Annotation::kValueMaxSize) {
+      CRASHPAD_RAW_LOG("Incorrect annotation length");
+      continue;
     }
 
     IOSIntermediateDumpWriter::ScopedArrayMap annotation_map(writer);
     WritePropertyCString(writer,
                          IntermediateDumpKey::kAnnotationName,
                          Annotation::kNameMaxLength,
-                         reinterpret_cast<const char*>(node->name()));
+                         reinterpret_cast<const char*>(annotation->name()));
     WritePropertyBytes(writer,
                        IntermediateDumpKey::kAnnotationValue,
-                       reinterpret_cast<const void*>(node->value()),
-                       node->size());
-    Annotation::Type type = node->type();
+                       reinterpret_cast<const void*>(annotation->value()),
+                       size);
+    Annotation::Type type = annotation->type();
     WritePropertyBytes(writer,
                        IntermediateDumpKey::kAnnotationType,
                        reinterpret_cast<const void*>(&type),

@@ -14,13 +14,17 @@
 
 #include "client/ios_handler/in_process_intermediate_dump_handler.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <sys/utsname.h>
 
 #include <atomic>
 #include <iterator>
 #include <memory>
+#include <new>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "base/apple/scoped_mach_vm.h"
 #include "base/files/file_path.h"
@@ -28,6 +32,8 @@
 #include "client/annotation.h"
 #include "client/annotation_list.h"
 #include "client/crashpad_info.h"
+#include "client/length_delimited_ring_buffer.h"
+#include "client/ring_buffer_annotation.h"
 #include "client/simple_string_dictionary.h"
 #include "gtest/gtest.h"
 #include "minidump/minidump_file_writer.h"
@@ -111,6 +117,7 @@ class InProcessIntermediateDumpHandlerTest : public testing::Test {
 
   const auto& path() const { return path_; }
   auto writer() const { return writer_.get(); }
+  const auto& system_data() const { return system_data_; }
 
 #if TARGET_OS_SIMULATOR
   // macOS 14.0 is 23A344, macOS 13.6.5 is 22G621, so if the first two
@@ -722,6 +729,383 @@ TEST_F(InProcessIntermediateDumpHandlerTest,
   }
   EXPECT_TRUE(found_mixed_mte);
   EXPECT_FALSE(found_tagged_mte_entry);
+#endif
+}
+
+namespace {
+
+class ScopedAnnotationsList {
+ public:
+  explicit ScopedAnnotationsList(AnnotationList* list)
+      : previous_(CrashpadInfo::GetCrashpadInfo()->annotations_list()) {
+    CrashpadInfo::GetCrashpadInfo()->set_annotations_list(list);
+  }
+  ~ScopedAnnotationsList() {
+    CrashpadInfo::GetCrashpadInfo()->set_annotations_list(previous_);
+  }
+
+ private:
+  AnnotationList* previous_;
+};
+
+class ScopedStopAndJoin {
+ public:
+  ScopedStopAndJoin(std::atomic<bool>* stop, std::thread* thread)
+      : stop_(stop), thread_(thread) {}
+  ~ScopedStopAndJoin() {
+    stop_->store(true, std::memory_order_release);
+    if (thread_->joinable()) {
+      thread_->join();
+    }
+  }
+
+ private:
+  std::atomic<bool>* stop_;
+  std::thread* thread_;
+};
+
+#if defined(ARCH_CPU_ARM64) && defined(VM_FLAGS_MTE)
+template <RingBufferCapacity Capacity>
+bool DecodeSingleRingBufferEntry(const AnnotationSnapshot& annotation,
+                                 std::string* out) {
+  RingBufferData<Capacity> data;
+  if (!data.DeserializeFromBuffer(annotation.value.data(),
+                                  annotation.value.size())) {
+    return false;
+  }
+  LengthDelimitedRingBufferReader reader(data);
+  std::vector<uint8_t> entry;
+  if (!reader.Pop(entry)) {
+    return false;
+  }
+  *out = std::string(reinterpret_cast<const char*>(entry.data()), entry.size());
+  return !reader.Pop(entry);
+}
+#endif
+
+}  // namespace
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestGuardedAnnotationLocksLiveSpinGuard) {
+#if TARGET_OS_SIMULATOR
+  if (HasMacOSBrokeDYLDTaskInfo()) {
+    ASSERT_TRUE(LoggingRemoveFile(path()));
+    return;
+  }
+#endif
+
+  constexpr Annotation::Type kRingBufferType = Annotation::UserDefinedType(71);
+  // Fill an 8 KiB ring buffer so `WritePropertyBytes()` holds the spin guard
+  // across an actual file write, giving the background poller a wide window.
+  // Declare annotations before `scoped_list` so `CrashpadInfo` is restored
+  // before annotation storage is destroyed.
+  RingBufferAnnotation<8192> ring_buffer(kRingBufferType, "#TEST# live_guard");
+  RingBufferAnnotation<64> busy_ring_buffer(kRingBufferType,
+                                            "#TEST# busy_guard");
+
+  AnnotationList local_list;
+  ScopedAnnotationsList scoped_list(&local_list);
+
+  std::string payload(2048, 'X');
+  ASSERT_TRUE(ring_buffer.Push(payload.data(), payload.size()));
+  ASSERT_TRUE(ring_buffer.Push(payload.data(), payload.size()));
+  ASSERT_TRUE(ring_buffer.Push(payload.data(), payload.size()));
+
+  std::atomic<bool> stop(false);
+  std::atomic<bool> poller_started(false);
+  std::atomic<size_t> observed_locked(0);
+
+  std::thread poller([&]() {
+    poller_started.store(true, std::memory_order_release);
+    size_t spins = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      {
+        auto guard = ring_buffer.TryCreateScopedSpinGuard(/*timeout_ns=*/0);
+        if (!guard) {
+          observed_locked.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Immediately release `guard` (if acquired) so the handler isn't
+        // starved.
+      }
+      if ((++spins & 63) == 0) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  ScopedStopAndJoin join_poller(&stop, &poller);
+
+  while (!poller_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  ScopedTempDir loop_dir;
+  for (int i = 0;
+       i < 500 && observed_locked.load(std::memory_order_relaxed) == 0;
+       ++i) {
+    base::FilePath iter_path =
+        loop_dir.path().Append("iter_" + std::to_string(i));
+    internal::IOSIntermediateDumpWriter iter_writer;
+    ASSERT_TRUE(iter_writer.Open(iter_path));
+    {
+      internal::IOSIntermediateDumpWriter::ScopedRootMap root_map(&iter_writer);
+      InProcessIntermediateDumpHandler::WriteModuleInfo(&iter_writer);
+    }
+    EXPECT_TRUE(iter_writer.Close());
+    EXPECT_TRUE(LoggingRemoveFile(iter_path));
+  }
+
+  stop.store(true, std::memory_order_release);
+  poller.join();
+
+  // Proves `WriteCrashpadAnnotationsList()` acquired the spin guard on the live
+  // `Annotation` rather than on the `ScopedVMRead` copy.
+  EXPECT_GT(observed_locked.load(std::memory_order_relaxed), 0u);
+
+  // Also verify normal capture (unlocked) and skip (pre-locked) behavior.
+  ASSERT_TRUE(busy_ring_buffer.Push("busy", 4));
+  auto busy_guard = busy_ring_buffer.TryCreateScopedSpinGuard(/*timeout_ns=*/0);
+  ASSERT_TRUE(busy_guard.has_value());
+
+  auto verify_dump = [&](const base::FilePath& dump_path) {
+    internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+    ASSERT_TRUE(process_snapshot.InitializeWithFilePath(dump_path, {}));
+
+    bool saw_live = false;
+    bool saw_busy = false;
+    for (const auto* module : process_snapshot.Modules()) {
+      for (const auto& annotation : module->AnnotationObjects()) {
+        if (annotation.name == "#TEST# live_guard") {
+          saw_live = true;
+          RingBufferData<8192> data;
+          ASSERT_TRUE(data.DeserializeFromBuffer(annotation.value.data(),
+                                                 annotation.value.size()));
+          LengthDelimitedRingBufferReader reader(data);
+          std::vector<uint8_t> entry;
+          ASSERT_TRUE(reader.Pop(entry));
+          EXPECT_EQ(entry.size(), payload.size());
+        } else if (annotation.name == "#TEST# busy_guard") {
+          saw_busy = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_live);
+    EXPECT_FALSE(saw_busy);
+  };
+
+  WriteReportAndCloseWriter();
+  verify_dump(path());
+
+  // Also exercise the guarded-annotation MTE path end to end on Simulator CQ.
+  {
+    internal::ScopedForceMemoryTaggingForTesting force_mte;
+    base::FilePath mte_path = loop_dir.path().Append("forced_mte");
+    internal::IOSIntermediateDumpWriter mte_writer;
+    ASSERT_TRUE(mte_writer.Open(mte_path));
+    {
+      internal::IOSIntermediateDumpWriter::ScopedRootMap root_map(&mte_writer);
+      InProcessIntermediateDumpHandler::WriteHeader(&mte_writer);
+      InProcessIntermediateDumpHandler::WriteProcessInfo(&mte_writer, {});
+      InProcessIntermediateDumpHandler::WriteSystemInfo(
+          &mte_writer, system_data(), ClockMonotonicNanoseconds());
+      InProcessIntermediateDumpHandler::WriteThreadInfo(&mte_writer, 0, 0);
+      InProcessIntermediateDumpHandler::WriteModuleInfo(&mte_writer);
+    }
+    ASSERT_TRUE(mte_writer.Close());
+    verify_dump(mte_path);
+  }
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestGuardedAnnotationConcurrentWritesNoCorruption) {
+#if TARGET_OS_SIMULATOR
+  if (HasMacOSBrokeDYLDTaskInfo()) {
+    ASSERT_TRUE(LoggingRemoveFile(path()));
+    return;
+  }
+#endif
+
+  constexpr Annotation::Type kRingBufferType = Annotation::UserDefinedType(72);
+  RingBufferAnnotation<256> ring_buffer(kRingBufferType, "#TEST# racing_rb");
+
+  AnnotationList local_list;
+  ScopedAnnotationsList scoped_list(&local_list);
+  ASSERT_TRUE(ring_buffer.Push("entry_00000000", 14));
+
+  std::atomic<bool> stop(false);
+  std::thread writer_thread([&]() {
+    uint32_t seq = 1;
+    char buf[15];
+    while (!stop.load(std::memory_order_acquire)) {
+      snprintf(buf, sizeof(buf), "entry_%08u", seq++);
+      ring_buffer.Push(buf, 14);
+      if ((seq & 15) == 0) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  ScopedStopAndJoin join_writer(&stop, &writer_thread);
+
+  ScopedTempDir loop_dir;
+  size_t captured_count = 0;
+  for (int i = 0; i < 25 || (captured_count == 0 && i < 200); ++i) {
+    base::FilePath iter_path =
+        loop_dir.path().Append("race_" + std::to_string(i));
+    internal::IOSIntermediateDumpWriter iter_writer;
+    ASSERT_TRUE(iter_writer.Open(iter_path));
+    {
+      internal::IOSIntermediateDumpWriter::ScopedRootMap root_map(&iter_writer);
+      InProcessIntermediateDumpHandler::WriteHeader(&iter_writer);
+      InProcessIntermediateDumpHandler::WriteProcessInfo(&iter_writer, {});
+      InProcessIntermediateDumpHandler::WriteSystemInfo(
+          &iter_writer, system_data(), ClockMonotonicNanoseconds());
+      InProcessIntermediateDumpHandler::WriteThreadInfo(&iter_writer, 0, 0);
+      InProcessIntermediateDumpHandler::WriteModuleInfo(&iter_writer);
+    }
+    ASSERT_TRUE(iter_writer.Close());
+
+    internal::ProcessSnapshotIOSIntermediateDump snapshot;
+    ASSERT_TRUE(snapshot.InitializeWithFilePath(iter_path, {}));
+    for (const auto* module : snapshot.Modules()) {
+      for (const auto& annotation : module->AnnotationObjects()) {
+        if (annotation.name != "#TEST# racing_rb") {
+          continue;
+        }
+        ++captured_count;
+        RingBufferData<256> data;
+        ASSERT_TRUE(data.DeserializeFromBuffer(annotation.value.data(),
+                                               annotation.value.size()));
+        LengthDelimitedRingBufferReader reader(data);
+        std::vector<uint8_t> entry;
+        size_t popped = 0;
+        while (reader.Pop(entry)) {
+          ++popped;
+          std::string s(reinterpret_cast<const char*>(entry.data()),
+                        entry.size());
+          ASSERT_EQ(s.size(), 14u);
+          EXPECT_EQ(s.substr(0, 6), "entry_");
+          entry.clear();
+        }
+        EXPECT_GT(popped, 0u);
+      }
+    }
+  }
+
+  stop.store(true, std::memory_order_release);
+  writer_thread.join();
+  EXPECT_GT(captured_count, 0u);
+
+  // Clean up fixture dump file for TearDown().
+  ASSERT_TRUE(LoggingRemoveFile(path()));
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest,
+       TestGuardedAnnotationTaggedMemory) {
+#if !defined(ARCH_CPU_ARM64) || !defined(VM_FLAGS_MTE)
+  GTEST_SKIP() << "Hardware MTE requires ARM64 and VM_FLAGS_MTE";
+#else
+  if (!internal::IsHardwareMemoryTaggingEnabled()) {
+    GTEST_SKIP() << "Hardware MTE is not enabled in this process";
+  }
+
+  constexpr Annotation::Type kRingBufferType = Annotation::UserDefinedType(73);
+
+  // Allocate backing memory before `scoped_list` so `CrashpadInfo` is restored
+  // before the heap and `VM_FLAGS_MTE` regions are freed.
+  auto heap_rb = std::make_unique<RingBufferAnnotation<64> >(
+      kRingBufferType, "#TEST# mte_heap_rb");
+
+  vm_address_t mte_region = 0;
+  vm_size_t page_size = vm_page_size;
+  kern_return_t kr = vm_allocate(mach_task_self(),
+                                 &mte_region,
+                                 page_size,
+                                 VM_FLAGS_ANYWHERE | VM_FLAGS_MTE);
+  ASSERT_EQ(kr, KERN_SUCCESS) << MachErrorMessage(kr, "vm_allocate");
+  base::apple::ScopedMachVM vm_owner(mte_region, page_size);
+
+  AnnotationList local_list;
+  ScopedAnnotationsList scoped_list(&local_list);
+
+  // 1. Static (`__DATA`, untagged) guarded annotation. Placement-new into
+  // static storage so repeated runs (`--gtest_repeat`) start with a fresh
+  // `link_node_` and register cleanly on `local_list`.
+  alignas(RingBufferAnnotation<64>) static unsigned char
+      static_rb_storage[sizeof(RingBufferAnnotation<64>)];
+  auto* static_rb = new (static_rb_storage)
+      RingBufferAnnotation<64>(kRingBufferType, "#TEST# mte_static_rb");
+  ASSERT_TRUE(static_rb->Push("static_val", 10));
+
+  // 2. Heap (`malloc`, MTE-tagged under checked-allocations when backed by
+  // system xzone allocator) guarded annotation.
+  ASSERT_TRUE(heap_rb->Push("heap_val", 8));
+
+  // 3, 4, 5. Explicit `VM_FLAGS_MTE` page holding a 16-byte-aligned valid
+  // tagged annotation, an 8-byte-offset (unaligned across granule boundaries)
+  // valid tagged annotation, and one whose granules are re-tagged to simulate a
+  // stale pointer.
+  const size_t tagged_size =
+      (sizeof(RingBufferAnnotation<64>) + 31) & ~size_t{15};
+  ASSERT_LE(tagged_size, 512u);
+  ASSERT_LE(1024 + tagged_size, page_size);
+
+  auto tag_range = [](vm_address_t base, size_t len, uint64_t tag) {
+    for (size_t off = 0; off < len; off += 16) {
+      SetMemoryTagForTesting((base + off) | (tag << 56));
+    }
+  };
+
+  tag_range(mte_region, tagged_size, 0x5);
+  auto* valid_mte_rb =
+      new (reinterpret_cast<void*>(mte_region | (0x5ULL << 56)))
+          RingBufferAnnotation<64>(kRingBufferType, "#TEST# mte_valid_rb");
+  ASSERT_TRUE(valid_mte_rb->Push("mte_ok", 6));
+
+  tag_range(mte_region + 512, tagged_size, 0x6);
+  auto* unaligned_mte_rb =
+      new (reinterpret_cast<void*>((mte_region + 512 + 8) | (0x6ULL << 56)))
+          RingBufferAnnotation<64>(kRingBufferType, "#TEST# mte_unaligned_rb");
+  ASSERT_TRUE(unaligned_mte_rb->Push("unalign_ok", 10));
+
+  tag_range(mte_region + 1024, tagged_size, 0x5);
+  auto* stale_mte_rb =
+      new (reinterpret_cast<void*>((mte_region + 1024) | (0x5ULL << 56)))
+          RingBufferAnnotation<64>(kRingBufferType, "#TEST# mte_stale_rb");
+  ASSERT_TRUE(stale_mte_rb->Push("mte_stale", 9));
+  // Re-tag the physical granules to 0x9 while `local_list` still holds the
+  // tag-0x5 pointer; `ScopedVMMap` must reject it cleanly without faulting.
+  tag_range(mte_region + 1024, tagged_size, 0x9);
+
+  WriteReportAndCloseWriter();
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+
+  std::string static_val;
+  std::string heap_val;
+  std::string mte_valid_val;
+  std::string mte_unaligned_val;
+  bool saw_stale = false;
+  for (const auto* module : process_snapshot.Modules()) {
+    for (const auto& annotation : module->AnnotationObjects()) {
+      if (annotation.name == "#TEST# mte_static_rb") {
+        ASSERT_TRUE(DecodeSingleRingBufferEntry<64>(annotation, &static_val));
+      } else if (annotation.name == "#TEST# mte_heap_rb") {
+        ASSERT_TRUE(DecodeSingleRingBufferEntry<64>(annotation, &heap_val));
+      } else if (annotation.name == "#TEST# mte_valid_rb") {
+        ASSERT_TRUE(
+            DecodeSingleRingBufferEntry<64>(annotation, &mte_valid_val));
+      } else if (annotation.name == "#TEST# mte_unaligned_rb") {
+        ASSERT_TRUE(
+            DecodeSingleRingBufferEntry<64>(annotation, &mte_unaligned_val));
+      } else if (annotation.name == "#TEST# mte_stale_rb") {
+        saw_stale = true;
+      }
+    }
+  }
+  EXPECT_EQ(static_val, "static_val");
+  EXPECT_EQ(heap_val, "heap_val");
+  EXPECT_EQ(mte_valid_val, "mte_ok");
+  EXPECT_EQ(mte_unaligned_val, "unalign_ok");
+  EXPECT_FALSE(saw_stale);
 #endif
 }
 
