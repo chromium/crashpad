@@ -48,9 +48,22 @@
 #include "util/file/filesystem.h"
 #include "util/ios/memory_tagging.h"
 #include "util/misc/capture_context.h"
+#include "util/misc/uuid.h"
 
 namespace crashpad {
 namespace test {
+
+class InProcessIntermediateDumpHandlerTestPeer {
+ public:
+  static void WriteModuleInfoAtAddress(
+      internal::IOSIntermediateDumpWriter* writer,
+      uint64_t address,
+      bool is_dyld) {
+    internal::InProcessIntermediateDumpHandler::WriteModuleInfoAtAddress(
+        writer, address, is_dyld);
+  }
+};
+
 namespace {
 
 using internal::InProcessIntermediateDumpHandler;
@@ -1383,6 +1396,224 @@ TEST_F(InProcessIntermediateDumpHandlerTest, TestExtraMemoryRangesWithMTE) {
   ASSERT_TRUE(memory->Read(&delegate));
   EXPECT_EQ(delegate.result, "0123456789abcdefEXTRA_MEM_MTE_OK");
 #endif
+}
+
+TEST_F(InProcessIntermediateDumpHandlerTest, TestMalformedMachOLoadCommands) {
+  auto append_bytes =
+      [](std::vector<uint8_t>* buf, const void* data, size_t size) {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+        buf->insert(buf->end(), bytes, bytes + size);
+      };
+
+  constexpr uint8_t kNonZeroUuidBytes[16] = {
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  UUID expected_uuid;
+  expected_uuid.InitializeFromBytes(kNonZeroUuidBytes);
+
+  // 1. `cmdsize == 0` must break out without looping forever or reading the
+  // trailing `LC_SOURCE_VERSION`.
+  std::vector<uint8_t> cmdsize_zero_image;
+  {
+    mach_header_64 header = {};
+    header.magic = MH_MAGIC_64;
+    header.filetype = MH_DYLIB;
+    header.ncmds = 2;
+    header.sizeofcmds = sizeof(load_command) + sizeof(source_version_command);
+    load_command bad_cmd = {};
+    bad_cmd.cmd = LC_SOURCE_VERSION;
+    bad_cmd.cmdsize = 0;
+    source_version_command trailing_ver = {};
+    trailing_ver.cmd = LC_SOURCE_VERSION;
+    trailing_ver.cmdsize = sizeof(source_version_command);
+    trailing_ver.version = 0x0001000200030004ULL;
+    append_bytes(&cmdsize_zero_image, &header, sizeof(header));
+    append_bytes(&cmdsize_zero_image, &bad_cmd, sizeof(bad_cmd));
+    append_bytes(&cmdsize_zero_image, &trailing_ver, sizeof(trailing_ver));
+  }
+
+  // 2. Misaligned `cmdsize` (not a multiple of 8 on 64-bit Mach-O) must break
+  // out without advancing to a misaligned load command.
+  std::vector<uint8_t> cmdsize_misaligned_image;
+  {
+    constexpr uint32_t kMisalignedCmdSize = sizeof(load_command) + 4;
+    mach_header_64 header = {};
+    header.magic = MH_MAGIC_64;
+    header.filetype = MH_DYLIB;
+    header.ncmds = 2;
+    header.sizeofcmds = kMisalignedCmdSize + sizeof(source_version_command);
+    load_command bad_cmd = {};
+    bad_cmd.cmd = LC_ID_DYLIB;
+    bad_cmd.cmdsize = kMisalignedCmdSize;
+    uint32_t pad = 0;
+    source_version_command trailing_ver = {};
+    trailing_ver.cmd = LC_SOURCE_VERSION;
+    trailing_ver.cmdsize = sizeof(source_version_command);
+    trailing_ver.version = 0x0001000200030004ULL;
+    append_bytes(&cmdsize_misaligned_image, &header, sizeof(header));
+    append_bytes(&cmdsize_misaligned_image, &bad_cmd, sizeof(bad_cmd));
+    append_bytes(&cmdsize_misaligned_image, &pad, sizeof(pad));
+    append_bytes(
+        &cmdsize_misaligned_image, &trailing_ver, sizeof(trailing_ver));
+  }
+
+  // 3. `nsects` exceeding `cmdsize` must clamp to the sections that fit inside
+  // `cmdsize` and still parse subsequent load commands.
+  static constexpr char kBoundedMsg[] = "#TEST# bounded_nsects_msg";
+  TestCrashReporterAnnotations bounded_crash_info = {};
+  bounded_crash_info.version = 5;
+  bounded_crash_info.message = reinterpret_cast<uint64_t>(kBoundedMsg);
+  std::vector<uint8_t> nsects_overflow_image;
+  {
+    mach_header_64 header = {};
+    header.magic = MH_MAGIC_64;
+    header.filetype = MH_DYLIB;
+    header.ncmds = 2;
+    header.sizeofcmds =
+        sizeof(segment_command_64) + sizeof(section_64) + sizeof(uuid_command);
+    segment_command_64 seg = {};
+    seg.cmd = LC_SEGMENT_64;
+    seg.cmdsize = sizeof(segment_command_64) + sizeof(section_64);
+    memcpy(seg.segname, SEG_DATA, sizeof(SEG_DATA));
+    seg.nsects = 100;
+    section_64 sect = {};
+    memcpy(sect.sectname, "__crash_info", sizeof("__crash_info"));
+    sect.addr = reinterpret_cast<uint64_t>(&bounded_crash_info);
+    sect.size = sizeof(bounded_crash_info);
+    uuid_command trailing_uuid = {};
+    trailing_uuid.cmd = LC_UUID;
+    trailing_uuid.cmdsize = sizeof(uuid_command);
+    memcpy(trailing_uuid.uuid, kNonZeroUuidBytes, sizeof(kNonZeroUuidBytes));
+    append_bytes(&nsects_overflow_image, &header, sizeof(header));
+    append_bytes(&nsects_overflow_image, &seg, sizeof(seg));
+    append_bytes(&nsects_overflow_image, &sect, sizeof(sect));
+    append_bytes(&nsects_overflow_image, &trailing_uuid, sizeof(trailing_uuid));
+  }
+
+  // 4. 16-byte `segname` and `sectname` fields without a NUL terminator must
+  // not read past 16 bytes or match shorter names.
+  static constexpr char kUnmatchedSegMsg[] = "#TEST# unmatched_seg_msg";
+  static constexpr char kUnmatchedSectMsg[] = "#TEST# unmatched_sect_msg";
+  static constexpr char kMatchedMsg[] = "#TEST# matched_after_non_nul";
+  TestCrashReporterAnnotations unmatched_seg_info = {};
+  unmatched_seg_info.version = 5;
+  unmatched_seg_info.message = reinterpret_cast<uint64_t>(kUnmatchedSegMsg);
+  TestCrashReporterAnnotations unmatched_sect_info = {};
+  unmatched_sect_info.version = 5;
+  unmatched_sect_info.message = reinterpret_cast<uint64_t>(kUnmatchedSectMsg);
+  TestCrashReporterAnnotations matched_info = {};
+  matched_info.version = 5;
+  matched_info.message = reinterpret_cast<uint64_t>(kMatchedMsg);
+  std::vector<uint8_t> non_nul_names_image;
+  {
+    mach_header_64 header = {};
+    header.magic = MH_MAGIC_64;
+    header.filetype = MH_DYLIB;
+    header.ncmds = 3;
+    header.sizeofcmds = 3 * sizeof(segment_command_64) + 3 * sizeof(section_64);
+
+    segment_command_64 text_seg = {};
+    text_seg.cmd = LC_SEGMENT_64;
+    text_seg.cmdsize = sizeof(segment_command_64);
+    memcpy(text_seg.segname, "__TEXT0123456789", 16);
+    text_seg.vmsize = 0x1234000;
+
+    segment_command_64 dirty_seg = {};
+    dirty_seg.cmd = LC_SEGMENT_64;
+    dirty_seg.cmdsize = sizeof(segment_command_64) + sizeof(section_64);
+    memcpy(dirty_seg.segname, "__DATA_DIRTYXXXX", 16);
+    dirty_seg.nsects = 1;
+    section_64 dirty_sect = {};
+    memcpy(dirty_sect.sectname, "__crash_info", sizeof("__crash_info"));
+    dirty_sect.addr = reinterpret_cast<uint64_t>(&unmatched_seg_info);
+    dirty_sect.size = sizeof(unmatched_seg_info);
+
+    segment_command_64 data_seg = {};
+    data_seg.cmd = LC_SEGMENT_64;
+    data_seg.cmdsize = sizeof(segment_command_64) + 2 * sizeof(section_64);
+    memcpy(data_seg.segname, SEG_DATA, sizeof(SEG_DATA));
+    data_seg.nsects = 2;
+    section_64 bad_sect = {};
+    memcpy(bad_sect.sectname, "__crash_infoXXXX", 16);
+    bad_sect.addr = reinterpret_cast<uint64_t>(&unmatched_sect_info);
+    bad_sect.size = sizeof(unmatched_sect_info);
+    section_64 good_sect = {};
+    memcpy(good_sect.sectname, "__crash_info", sizeof("__crash_info"));
+    good_sect.addr = reinterpret_cast<uint64_t>(&matched_info);
+    good_sect.size = sizeof(matched_info);
+
+    append_bytes(&non_nul_names_image, &header, sizeof(header));
+    append_bytes(&non_nul_names_image, &text_seg, sizeof(text_seg));
+    append_bytes(&non_nul_names_image, &dirty_seg, sizeof(dirty_seg));
+    append_bytes(&non_nul_names_image, &dirty_sect, sizeof(dirty_sect));
+    append_bytes(&non_nul_names_image, &data_seg, sizeof(data_seg));
+    append_bytes(&non_nul_names_image, &bad_sect, sizeof(bad_sect));
+    append_bytes(&non_nul_names_image, &good_sect, sizeof(good_sect));
+  }
+
+  struct SyntheticImage {
+    const char* name;
+    const std::vector<uint8_t>* bytes;
+  };
+  const SyntheticImage images[] = {
+      {"cmdsize_zero", &cmdsize_zero_image},
+      {"cmdsize_misaligned", &cmdsize_misaligned_image},
+      {"nsects_overflow", &nsects_overflow_image},
+      {"non_nul_names", &non_nul_names_image},
+  };
+
+  {
+    internal::IOSIntermediateDumpWriter::ScopedRootMap root_map(writer());
+    InProcessIntermediateDumpHandler::WriteHeader(writer());
+    InProcessIntermediateDumpHandler::WriteProcessInfo(writer(), {});
+    InProcessIntermediateDumpHandler::WriteSystemInfo(
+        writer(), system_data(), ClockMonotonicNanoseconds());
+    InProcessIntermediateDumpHandler::WriteThreadInfo(writer(), 0, 0);
+    internal::IOSIntermediateDumpWriter::ScopedArray modules_array(
+        writer(), internal::IntermediateDumpKey::kModules);
+    for (const auto& image : images) {
+      internal::IOSIntermediateDumpWriter::ScopedArrayMap module_map(writer());
+      writer()->AddPropertyCString(
+          internal::IntermediateDumpKey::kName, 64, image.name);
+      const uint64_t address = reinterpret_cast<uint64_t>(image.bytes->data());
+      writer()->AddProperty(internal::IntermediateDumpKey::kAddress, &address);
+      InProcessIntermediateDumpHandlerTestPeer::WriteModuleInfoAtAddress(
+          writer(), address, /*is_dyld=*/false);
+    }
+  }
+  EXPECT_TRUE(writer()->Close());
+
+  internal::ProcessSnapshotIOSIntermediateDump process_snapshot;
+  ASSERT_TRUE(process_snapshot.InitializeWithFilePath(path(), {}));
+  ASSERT_EQ(process_snapshot.Modules().size(), std::size(images));
+
+  for (const auto* module : process_snapshot.Modules()) {
+    if (module->Name() == "cmdsize_zero" ||
+        module->Name() == "cmdsize_misaligned") {
+      uint16_t v0 = 1;
+      uint16_t v1 = 1;
+      uint16_t v2 = 1;
+      uint16_t v3 = 1;
+      module->SourceVersion(&v0, &v1, &v2, &v3);
+      EXPECT_EQ(v0, 0);
+      EXPECT_EQ(v1, 0);
+      EXPECT_EQ(v2, 0);
+      EXPECT_EQ(v3, 0);
+      EXPECT_TRUE(module->AnnotationsVector().empty());
+    } else if (module->Name() == "nsects_overflow") {
+      UUID uuid;
+      uint32_t age = 0;
+      module->UUIDAndAge(&uuid, &age);
+      EXPECT_EQ(uuid, expected_uuid);
+      ASSERT_EQ(module->AnnotationsVector().size(), 1u);
+      EXPECT_EQ(module->AnnotationsVector()[0], kBoundedMsg);
+    } else if (module->Name() == "non_nul_names") {
+      EXPECT_EQ(module->Size(), 0u);
+      ASSERT_EQ(module->AnnotationsVector().size(), 1u);
+      EXPECT_EQ(module->AnnotationsVector()[0], kMatchedMsg);
+    } else {
+      ADD_FAILURE() << "Unexpected module: " << module->Name();
+    }
+  }
 }
 
 }  // namespace test

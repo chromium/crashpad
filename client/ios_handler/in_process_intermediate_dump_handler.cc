@@ -406,12 +406,12 @@ vm_address_t CalculateStackRegion(vm_address_t stack_pointer,
 
     while (try_address += region_size,
            original_try_address = try_address,
-           (kr = MachVMRegionRecurseDeepest(mach_task_self(),
-                                            &try_address,
-                                            &region_size,
-                                            &depth,
-                                            &protection,
-                                            &user_tag) == KERN_SUCCESS) &&
+           ((kr = MachVMRegionRecurseDeepest(mach_task_self(),
+                                             &try_address,
+                                             &region_size,
+                                             &depth,
+                                             &protection,
+                                             &user_tag)) == KERN_SUCCESS) &&
                try_address == original_try_address &&
                (protection & VM_PROT_READ) != 0 &&
                user_tag == VM_MEMORY_STACK) {
@@ -785,10 +785,11 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
   }
 
   mach_msg_type_number_t thread_count = 0;
-  thread_act_array_t threads;
+  thread_act_array_t threads = nullptr;
   kr = task_threads(mach_task_self(), &threads, &thread_count);
   if (kr != KERN_SUCCESS) {
     CRASHPAD_RAW_LOG_ERROR(kr, "task_threads");
+    return;
   }
   ScopedTaskThreads threads_vm_owner(threads, thread_count);
 
@@ -843,7 +844,7 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
 
     // Thread ID.
 #if defined(ARCH_CPU_ARM64)
-    uint64_t thread_id;
+    uint64_t thread_id = 0;
 #endif
     count = THREAD_IDENTIFIER_INFO_COUNT;
     kr = thread_info(thread,
@@ -868,7 +869,8 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
 #if defined(ARCH_CPU_ARM64)
     // For uncaught NSExceptions, use the frames passed from the system rather
     // than the current thread state.
-    if (num_frames > 0 && exception_thread_id == thread_id) {
+    if (num_frames > 0 && exception_thread_id != 0 &&
+        exception_thread_id == thread_id) {
       WriteProperty(writer,
                     IntermediateDumpKey::kThreadUncaughtNSExceptionFrames,
                     frames,
@@ -878,16 +880,16 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
 #endif
 
 #if defined(ARCH_CPU_X86_64)
-    x86_thread_state64_t thread_state;
-    x86_float_state64_t float_state;
-    x86_debug_state64_t debug_state;
+    x86_thread_state64_t thread_state = {};
+    x86_float_state64_t float_state = {};
+    x86_debug_state64_t debug_state = {};
     mach_msg_type_number_t thread_state_count = x86_THREAD_STATE64_COUNT;
     mach_msg_type_number_t float_state_count = x86_FLOAT_STATE64_COUNT;
     mach_msg_type_number_t debug_state_count = x86_DEBUG_STATE64_COUNT;
 #elif defined(ARCH_CPU_ARM64)
-    arm_thread_state64_t thread_state;
-    arm_neon_state64_t float_state;
-    arm_debug_state64_t debug_state;
+    arm_thread_state64_t thread_state = {};
+    arm_neon_state64_t float_state = {};
+    arm_debug_state64_t debug_state = {};
     mach_msg_type_number_t thread_state_count = ARM_THREAD_STATE64_COUNT;
     mach_msg_type_number_t float_state_count = ARM_NEON_STATE64_COUNT;
     mach_msg_type_number_t debug_state_count = ARM_DEBUG_STATE64_COUNT;
@@ -897,9 +899,15 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
                           kThreadStateFlavor,
                           reinterpret_cast<thread_state_t>(&thread_state),
                           &thread_state_count);
-    if (kr != KERN_SUCCESS) {
+    const bool has_thread_state = (kr == KERN_SUCCESS);
+    if (!has_thread_state) {
       CRASHPAD_RAW_LOG_ERROR(kr, "thread_get_state::kThreadStateFlavor");
+      thread_state = {};
     }
+    // `ThreadSnapshotIOSIntermediateDump::Initialize()` and
+    // `ExceptionSnapshotIOSIntermediateDump::LoadContextFromThread()` require
+    // all three state keys to apply CPU and exception context, so always write
+    // all three states (zero-filled on failure).
     WriteProperty(writer, IntermediateDumpKey::kThreadState, &thread_state);
 
     kr = thread_get_state(thread,
@@ -908,6 +916,7 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
                           &float_state_count);
     if (kr != KERN_SUCCESS) {
       CRASHPAD_RAW_LOG_ERROR(kr, "thread_get_state::kFloatStateFlavor");
+      float_state = {};
     }
     WriteProperty(writer, IntermediateDumpKey::kFloatState, &float_state);
 
@@ -917,28 +926,31 @@ void InProcessIntermediateDumpHandler::WriteThreadInfo(
                           &debug_state_count);
     if (kr != KERN_SUCCESS) {
       CRASHPAD_RAW_LOG_ERROR(kr, "thread_get_state::kDebugStateFlavor");
+      debug_state = {};
     }
     WriteProperty(writer, IntermediateDumpKey::kDebugState, &debug_state);
 
+    if (has_thread_state) {
 #if defined(ARCH_CPU_X86_64)
-    vm_address_t stack_pointer = thread_state.__rsp;
+      vm_address_t stack_pointer = thread_state.__rsp;
 #elif defined(ARCH_CPU_ARM64)
-    vm_address_t stack_pointer = arm_thread_state64_get_sp(thread_state);
+      vm_address_t stack_pointer = arm_thread_state64_get_sp(thread_state);
 #endif
 
-    vm_size_t stack_region_size;
-    const vm_address_t stack_region_address =
-        CalculateStackRegion(stack_pointer, &stack_region_size);
-    WriteProperty(writer,
-                  IntermediateDumpKey::kStackRegionAddress,
-                  &stack_region_address);
-    WritePropertyBytes(writer,
-                       IntermediateDumpKey::kStackRegionData,
-                       reinterpret_cast<const void*>(stack_region_address),
-                       stack_region_size);
+      vm_size_t stack_region_size;
+      const vm_address_t stack_region_address =
+          CalculateStackRegion(stack_pointer, &stack_region_size);
+      WriteProperty(writer,
+                    IntermediateDumpKey::kStackRegionAddress,
+                    &stack_region_address);
+      WritePropertyBytes(writer,
+                         IntermediateDumpKey::kStackRegionData,
+                         reinterpret_cast<const void*>(stack_region_address),
+                         stack_region_size);
 
-    // Grab extra memory from context.
-    CaptureMemoryPointedToByThreadState(writer, thread_state);
+      // Grab extra memory from context.
+      CaptureMemoryPointedToByThreadState(writer, thread_state);
+    }
   }
 }
 
@@ -960,6 +972,7 @@ void InProcessIntermediateDumpHandler::WriteModuleInfo(
                                &count);
   if (kr != KERN_SUCCESS) {
     CRASHPAD_RAW_LOG_ERROR(kr, "task_info");
+    return;
   }
 
   ScopedVMRead<dyld_all_image_infos> image_infos;
@@ -1136,31 +1149,48 @@ void InProcessIntermediateDumpHandler::WriteModuleInfoAtAddress(
   for (uint32_t cmd_index = 0, cumulative_cmd_size = 0;
        cmd_index < header->ncmds && cumulative_cmd_size < header->sizeofcmds;
        ++cmd_index) {
-    if (command_vm_read_ptr->cmd == LC_SEGMENT_64) {
+    if (header->sizeofcmds - cumulative_cmd_size < sizeof(load_command) ||
+        command_vm_read_ptr->cmdsize < sizeof(load_command) ||
+        (command_vm_read_ptr->cmdsize % sizeof(uint64_t)) != 0 ||
+        command_vm_read_ptr->cmdsize >
+            header->sizeofcmds - cumulative_cmd_size) {
+      break;
+    }
+    if (command_vm_read_ptr->cmd == LC_SEGMENT_64 &&
+        command_vm_read_ptr->cmdsize >= sizeof(segment_command_64)) {
       const segment_command_64* segment_vm_read_ptr =
           reinterpret_cast<const segment_command_64*>(command_vm_read_ptr);
-      if (strcmp(segment_vm_read_ptr->segname, SEG_TEXT) == 0) {
+      if (strncmp(segment_vm_read_ptr->segname,
+                  SEG_TEXT,
+                  sizeof(segment_vm_read_ptr->segname)) == 0) {
         WriteProperty(
             writer, IntermediateDumpKey::kSize, &segment_vm_read_ptr->vmsize);
         slide = address - segment_vm_read_ptr->vmaddr;
-      } else if (strcmp(segment_vm_read_ptr->segname, SEG_DATA) == 0 ||
+      } else if (strncmp(segment_vm_read_ptr->segname,
+                         SEG_DATA,
+                         sizeof(segment_vm_read_ptr->segname)) == 0 ||
                  // dyld puts __crash_info in __DATA_DIRTY.
-                 strcmp(segment_vm_read_ptr->segname, "__DATA_DIRTY") == 0) {
+                 strncmp(segment_vm_read_ptr->segname,
+                         "__DATA_DIRTY",
+                         sizeof(segment_vm_read_ptr->segname)) == 0) {
         WriteDataSegmentAnnotations(writer, segment_vm_read_ptr, slide);
       }
-    } else if (command_vm_read_ptr->cmd == LC_ID_DYLIB) {
+    } else if (command_vm_read_ptr->cmd == LC_ID_DYLIB &&
+               command_vm_read_ptr->cmdsize >= sizeof(dylib_command)) {
       const dylib_command* dylib_vm_read_ptr =
           reinterpret_cast<const dylib_command*>(command_vm_read_ptr);
       WriteProperty(writer,
                     IntermediateDumpKey::kDylibCurrentVersion,
                     &dylib_vm_read_ptr->dylib.current_version);
-    } else if (command_vm_read_ptr->cmd == LC_SOURCE_VERSION) {
+    } else if (command_vm_read_ptr->cmd == LC_SOURCE_VERSION &&
+               command_vm_read_ptr->cmdsize >= sizeof(source_version_command)) {
       const source_version_command* source_version_vm_read_ptr =
           reinterpret_cast<const source_version_command*>(command_vm_read_ptr);
       WriteProperty(writer,
                     IntermediateDumpKey::kSourceVersion,
                     &source_version_vm_read_ptr->version);
-    } else if (command_vm_read_ptr->cmd == LC_UUID) {
+    } else if (command_vm_read_ptr->cmd == LC_UUID &&
+               command_vm_read_ptr->cmdsize >= sizeof(uuid_command)) {
       const uuid_command* uuid_vm_read_ptr =
           reinterpret_cast<const uuid_command*>(command_vm_read_ptr);
       WriteProperty(
@@ -1180,12 +1210,20 @@ void InProcessIntermediateDumpHandler::WriteDataSegmentAnnotations(
     IOSIntermediateDumpWriter* writer,
     const segment_command_64* segment_vm_read_ptr,
     vm_size_t slide) {
+  if (segment_vm_read_ptr->cmdsize < sizeof(segment_command_64)) {
+    return;
+  }
+  const uint32_t max_sects =
+      (segment_vm_read_ptr->cmdsize - sizeof(segment_command_64)) /
+      sizeof(section_64);
+  const uint32_t nsects = std::min(segment_vm_read_ptr->nsects, max_sects);
   const section_64* section_vm_read_ptr = reinterpret_cast<const section_64*>(
       reinterpret_cast<uint64_t>(segment_vm_read_ptr) +
       sizeof(segment_command_64));
-  for (uint32_t sect_index = 0; sect_index <= segment_vm_read_ptr->nsects;
-       ++sect_index) {
-    if (strcmp(section_vm_read_ptr->sectname, "crashpad_info") == 0) {
+  for (uint32_t sect_index = 0; sect_index < nsects; ++sect_index) {
+    if (strncmp(section_vm_read_ptr->sectname,
+                "crashpad_info",
+                sizeof(section_vm_read_ptr->sectname)) == 0) {
       if (section_vm_read_ptr->size >= sizeof(CrashpadInfo)) {
         ScopedVMRead<CrashpadInfo> crashpad_info;
         if (crashpad_info.Read(section_vm_read_ptr->addr + slide) &&
@@ -1200,7 +1238,9 @@ void InProcessIntermediateDumpHandler::WriteDataSegmentAnnotations(
                                                          crashpad_info.get());
         }
       }
-    } else if (strcmp(section_vm_read_ptr->sectname, "__crash_info") == 0) {
+    } else if (strncmp(section_vm_read_ptr->sectname,
+                       "__crash_info",
+                       sizeof(section_vm_read_ptr->sectname)) == 0) {
       if (section_vm_read_ptr->size >= sizeof(crashreporter_annotations_t)) {
         ScopedVMRead<crashreporter_annotations_t> crash_info;
         if (crash_info.Read(section_vm_read_ptr->addr + slide) &&
