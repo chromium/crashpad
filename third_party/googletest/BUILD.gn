@@ -18,17 +18,25 @@ import("../../build/test.gni")
 if (crashpad_is_in_chromium) {
   group("googletest") {
     testonly = true
-    public_deps = [ "//testing/gtest" ]
+    public_deps = [
+      "//testing/gtest",
+      "//third_party/googletest:gtest",
+    ]
   }
+
   group("googlemock") {
     testonly = true
-    public_deps = [ "//testing/gmock" ]
+    public_deps = [
+      "//testing/gmock",
+      "//third_party/googletest:gmock",
+    ]
   }
 } else if (crashpad_is_in_dart || crashpad_is_in_fuchsia) {
   group("googletest") {
     testonly = true
     public_deps = [ "//third_party/googletest:gtest" ]
   }
+
   group("googlemock") {
     testonly = true
     public_deps = [ "//third_party/googletest:gmock" ]
