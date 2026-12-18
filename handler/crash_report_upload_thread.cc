@@ -386,9 +386,16 @@ bool CrashReportUploadThread::ShouldRateLimitUpload(
   time_t last_upload_attempt_time;
   if (settings->GetLastUploadAttemptTime(&last_upload_attempt_time)) {
     const time_t now = time(nullptr);
+    // TODO(crbug.com/42310127): get interval length, max upload attempts
+    // allowed, and previous upload attempts allowed from settings, then update
+    // their values after an upload attempt.
     constexpr int kUploadAttemptIntervalSeconds = 60 * 60;  // 1 hour
-    const auto should_rate_limit = ShouldRateLimit(
-        now, last_upload_attempt_time, kUploadAttemptIntervalSeconds);
+    const auto should_rate_limit =
+        ShouldRateLimit(now,
+                        last_upload_attempt_time,
+                        kUploadAttemptIntervalSeconds,
+                        /*upload_attempts_allowed_after_last_upload_attempt=*/0,
+                        /*max_upload_attempts_allowed=*/1);
     if (should_rate_limit.skip_reason.has_value()) {
       database_->SkipReportUpload(report.uuid, *should_rate_limit.skip_reason);
       return true;

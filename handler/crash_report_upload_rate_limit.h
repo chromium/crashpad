@@ -15,6 +15,7 @@
 #ifndef CRASHPAD_HANDLER_CRASH_REPORT_UPLOAD_RATE_LIMIT_H_
 #define CRASHPAD_HANDLER_CRASH_REPORT_UPLOAD_RATE_LIMIT_H_
 
+#include <stdint.h>
 #include <time.h>
 
 #include <optional>
@@ -29,11 +30,11 @@ namespace crashpad {
 inline constexpr int kBackwardsClockTolerance = 60 * 60 * 24;  // 1 day
 
 //! \brief The return type of `ShouldRateLimit()`. Describes the number of
-//!     crash-report upload attempts in the past interval, and if upload
-//!     should be skipped, the reason why.
+//!     crash-report upload attempts allowed, and if upload should be skipped,
+//!     the reason why.
 struct ShouldRateLimitResult {
-  //! \brief The number of upload attempts in the past interval.
-  unsigned int attempts_in_interval;
+  //! \brief The number of crash-report upload attempts currently allowed.
+  double upload_attempts_allowed;
 
   //! \brief If the crash should be skipped, the reason why. `std::nullopt`
   //!     otherwise.
@@ -48,12 +49,19 @@ struct ShouldRateLimitResult {
 //!     upload attempt.
 //! \param[in] interval_seconds The unit of time, in seconds, over which to
 //!     perform rate-limiting calculations (an "interval").
+//! \param[in] upload_attempts_allowed_after_last_upload_attempt The number of
+//!     upload attempts allowed as of `last_upload_attempt_time`.
+//! \param[in] max_upload_attempts_allowed The maximum number of crash-report
+//!     upload attempts allowed per interval.
 //!
-//! \return The number of upload attempts in the past interval, and if the
-//!     current crash report should be skipped, the reason why.
-ShouldRateLimitResult ShouldRateLimit(time_t now,
-                                      time_t last_upload_attempt_time,
-                                      time_t interval_seconds);
+//! \return The number of upload attempts currently allowed, and if the current
+//!     crash report should be skipped, the reason why.
+ShouldRateLimitResult ShouldRateLimit(
+    time_t now,
+    time_t last_upload_attempt_time,
+    uint32_t interval_seconds,
+    double upload_attempts_allowed_after_last_upload_attempt,
+    double max_upload_attempts_allowed);
 
 }  // namespace crashpad
 
